@@ -159,7 +159,7 @@ func TestEmailsByIDsAndMailboxes(t *testing.T) {
 }
 
 // 搜索范围「当前文件夹」: 只在给定的文件夹里找, 可以跨账号, 并带上视图的条件; 短查询走子串匹配。
-func TestSearchEmailsIn(t *testing.T) {
+func TestSearchFiltered(t *testing.T) {
 	ctx := context.Background()
 	s := openTemp(t)
 	at := func(i int) time.Time { return time.Unix(int64(1700000000+i), 0) }
@@ -185,26 +185,26 @@ func TestSearchEmailsIn(t *testing.T) {
 		return strings.Join(out, " ")
 	}
 
-	got, err := s.SearchEmailsIn(ctx, []MailboxRef{{AccountID: "c", MailboxID: "inbox"}}, EmailFilter{}, "faktura", 20)
+	got, err := s.SearchFiltered(ctx, "", []MailboxRef{{AccountID: "c", MailboxID: "inbox"}}, nil, SearchText{Text: "faktura"}, 20)
 	if err != nil || ids(got) != "c/in" {
 		t.Fatalf("one folder: %q, %v", ids(got), err)
 	}
-	got, err = s.SearchEmailsIn(ctx, []MailboxRef{
+	got, err = s.SearchFiltered(ctx, "", []MailboxRef{
 		{AccountID: "c", MailboxID: "inbox"}, {AccountID: "c", MailboxID: "inbox-sub"}, {AccountID: "f", MailboxID: "inbox"},
-	}, EmailFilter{}, "faktura", 20)
+	}, nil, SearchText{Text: "faktura"}, 20)
 	if err != nil || ids(got) != "f/in c/in c/sub" {
 		t.Fatalf("folders across accounts: %q, %v", ids(got), err)
 	}
-	got, err = s.SearchEmailsIn(ctx, []MailboxRef{{AccountID: "c", MailboxID: "inbox"}, {AccountID: "f", MailboxID: "inbox"}},
-		EmailFilter{Unread: true}, "faktura", 20)
+	got, err = s.SearchFiltered(ctx, "", []MailboxRef{{AccountID: "c", MailboxID: "inbox"}, {AccountID: "f", MailboxID: "inbox"}},
+		[]EmailFilter{{Unread: true}}, SearchText{Text: "faktura"}, 20)
 	if err != nil || ids(got) != "c/in" {
 		t.Fatalf("unread only: %q, %v", ids(got), err)
 	}
-	got, err = s.SearchEmailsIn(ctx, []MailboxRef{{AccountID: "c", MailboxID: "archive"}}, EmailFilter{}, "li", 20)
+	got, err = s.SearchFiltered(ctx, "", []MailboxRef{{AccountID: "c", MailboxID: "archive"}}, nil, SearchText{Text: "li"}, 20)
 	if err != nil || ids(got) != "c/arch" {
 		t.Fatalf("short query: %q, %v", ids(got), err)
 	}
-	if got, err := s.SearchEmailsIn(ctx, nil, EmailFilter{}, "faktura", 20); err != nil || len(got) != 0 {
+	if got, err := s.SearchFiltered(ctx, "", nil, nil, SearchText{Text: "faktura"}, 20); err != nil || len(got) != 0 {
 		t.Fatalf("no folders: %q, %v", ids(got), err)
 	}
 }

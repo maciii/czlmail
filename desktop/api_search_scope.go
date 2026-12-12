@@ -22,10 +22,6 @@ const (
 	searchScopeAll        = "all"
 )
 
-// searchServerMaxFolders 是向服务端按文件夹逐个查询 (每个一个 Email/query) 的上限;
-// 文件夹更多时查整个账号, 命中的再在本地按文件夹筛, 免得一个请求里的调用数超过服务器的 maxCallsInRequest。
-const searchServerMaxFolders = 8
-
 // SearchScope 是一次搜索的范围与条件: 选的范围、界面当前所在的位置, 以及搜索面板上的条件。
 // 条件的零值不筛选; 没有文字也没有条件时不搜索。
 type SearchScope struct {
@@ -58,12 +54,14 @@ type SearchScope struct {
 
 // searchConditions 是面板条件对应的本地与服务端条件; after / before 已换成时间。
 type searchConditions struct {
-	local  store.EmailFilter
-	server syncer.EmailFilter
+	local store.EmailFilter
+	// server 是几组条件, 满足任意一组即可: 「收件人」含抄送, 而服务端的 to 与 cc 是两个条件。
+	server []syncer.EmailFilter
 	any    bool
 }
 
-func (sc SearchScope) conditions() searchConditions {
+// conditions 换算面板条件; text 是搜索框里的文字, 只进服务端条件 (本地经 store.SearchText)。
+func (sc SearchScope) conditions(text string) searchConditions {
 	day := func(s string) time.Time {
 		t, err := time.ParseInLocation(time.DateOnly, strings.TrimSpace(s), time.Local)
 		if err != nil {
@@ -90,19 +88,25 @@ func (sc SearchScope) conditions() searchConditions {
 			After: after, Before: before, MinSize: max(sc.MinSize, 0), MaxSize: max(sc.MaxSize, 0),
 			NotKeywords: notKeywords,
 		},
-		server: syncer.EmailFilter{
-			From: strings.TrimSpace(sc.From), To: strings.TrimSpace(sc.To), Subject: strings.TrimSpace(sc.Subject),
-			Body: strings.TrimSpace(sc.Body), After: after, Before: before,
-			Unread: sc.Unread, Read: sc.Read, Flagged: sc.Flagged, HasAttachment: sc.Attachment,
-			MinSize: max(sc.MinSize, 0), MaxSize: max(sc.MaxSize, 0),
-		},
 	}
 	if sc.Flagged {
 		c.local.Flag = "flagged"
 	}
-	f := c.server
-	c.any = f.From != "" || f.To != "" || f.Subject != "" || f.Body != "" || !after.IsZero() || !before.IsZero() ||
-		f.MinSize > 0 || f.MaxSize > 0 || f.Unread || f.Read || f.Flagged || f.HasAttachment || len(notKeywords) > 0
+	f := syncer.EmailFilter{
+		Text: strings.TrimSpace(text), From: strings.TrimSpace(sc.From), To: strings.TrimSpace(sc.To),
+		Subject: strings.TrimSpace(sc.Subject), Body: strings.TrimSpace(sc.Body), After: after, Before: before,
+		Unread: sc.Unread, Read: sc.Read, Flagged: sc.Flagged, HasAttachment: sc.Attachment,
+		MinSize: max(sc.MinSize, 0), MaxSize: max(sc.MaxSize, 0), NotKeywords: notKeywords,
+	}
+	c.any = f.Text != "" || f.From != "" || f.To != "" || f.Subject != "" || f.Body != "" ||
+		!after.IsZero() || !before.IsZero() || f.MinSize > 0 || f.MaxSize > 0 ||
+		f.Unread || f.Read || f.Flagged || f.HasAttachment || len(notKeywords) > 0
+	c.server = []syncer.EmailFilter{f}
+	if f.To != "" {
+		cc := f
+		cc.To, cc.CC = "", f.To
+		c.server = append(c.server, cc)
+	}
 	return c
 }
 
@@ -111,6 +115,8 @@ type searchTarget struct {
 	accountID string
 	// boxes 为空表示整个账号。
 	boxes []store.MailboxRef
+	// notOnlyIn 是「除垃圾邮件与已删除外」排除的文件夹: 服务端用一个条件排除, 不必逐个查 boxes。
+	notOnlyIn []string
 	// filter 是统一视图自带的条件 (「未读」、筛选文件夹), 只在本地缓存里查得了。
 	filter store.EmailFilter
 }
@@ -119,21 +125,6 @@ type searchTarget struct {
 func (t searchTarget) localOnly() bool {
 	f := t.filter
 	return f.Unread || f.Flag != "" || len(f.Keywords) > 0 || f.Attachment || f.From != ""
-}
-
-// withConditions 是视图自带的条件再加上面板的条件。
-func (t searchTarget) withConditions(c store.EmailFilter) store.EmailFilter {
-	f := c
-	f.Unread = f.Unread || t.filter.Unread
-	f.Attachment = f.Attachment || t.filter.Attachment
-	f.Keywords = t.filter.Keywords
-	if t.filter.Flag != "" {
-		f.Flag = t.filter.Flag
-	}
-	if f.From == "" {
-		f.From = t.filter.From
-	}
-	return f
 }
 
 // SearchEmailsScoped 在本地缓存里按范围与条件检索, 界面先用它立即出结果。
@@ -154,13 +145,11 @@ func (a *App) searchScoped(scope SearchScope, query string, limit int, server bo
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	query = strings.TrimSpace(query)
-	cond := scope.conditions()
+	cond := scope.conditions(query)
 	// 没有文字也没有条件就是不搜索; 只有条件 (如「这个文件夹里有附件的未读」) 时按条件列出。
-	if query == "" && !cond.any {
+	if !cond.any {
 		return nil, nil
 	}
-	cond.server.Text = query
 	text := store.SearchText{Text: query, Body: scope.Body}
 	targets, err := a.searchTargets(st, scope)
 	if err != nil {
@@ -192,26 +181,32 @@ func (a *App) searchScoped(scope SearchScope, query string, limit int, server bo
 func (a *App) searchTarget(
 	st *store.Store, t searchTarget, text store.SearchText, cond searchConditions, limit int, server bool,
 ) ([]store.EmailSummary, error) {
-	filter := t.withConditions(cond.local)
+	// 视图自带的条件与面板的条件同时满足。
+	filters := []store.EmailFilter{t.filter, cond.local}
 
 	var remote []string
 	if server && !t.localOnly() {
 		if s, err := a.syncerFor(t.accountID); err == nil {
 			var ids []string
-			if len(t.boxes) <= searchServerMaxFolders {
+			queries := slices.Clone(cond.server)
+			if len(t.notOnlyIn) > 0 {
+				for i := range queries {
+					queries[i].NotOnlyIn = t.notOnlyIn
+				}
+			} else {
 				for _, b := range t.boxes {
 					ids = append(ids, b.MailboxID)
 				}
 			}
 			ctx, cancel := context.WithTimeout(a.ctx, fillPageTimeout)
-			remote, err = s.SearchServerIn(ctx, t.accountID, cond.server, ids, limit)
+			remote, err = s.SearchServer(ctx, t.accountID, queries, ids, limit)
 			cancel()
 			if err != nil {
 				a.log.Warn("scoped server search", "account", t.accountID, "err", err)
 			}
 		}
 	}
-	local, err := st.SearchFiltered(a.ctx, t.accountID, t.boxes, filter, text, limit)
+	local, err := st.SearchFiltered(a.ctx, t.accountID, t.boxes, filters, text, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -225,9 +220,11 @@ func (a *App) searchTarget(
 			extra = append(extra, id)
 		}
 	}
-	// 服务端命中的再按本地能判断的条件与文件夹过一遍 (文字除外: 正文多半不在本地),
-	// 服务器不处理的条件 (「无标签」) 与按整个账号查回来的文件夹之外的邮件就此去掉。
-	more, err := st.FilterEmailIDs(a.ctx, t.accountID, extra, t.boxes, filter)
+	// 服务端命中的再按本地的状态与文件夹过一遍: 刚在本机标为已读、移走的不该再冒出来。
+	// 文字条件以服务器为准: 正文多半不在本地, 本地的子串匹配也不认非英文字母的大小写与变音符号 (Привет / привет、Novák / novak)。
+	state := cond.local
+	state.From, state.To, state.Subject = "", "", ""
+	more, err := st.FilterEmailIDs(a.ctx, t.accountID, extra, t.boxes, []store.EmailFilter{state})
 	if err != nil {
 		return nil, err
 	}
@@ -243,7 +240,8 @@ func (a *App) searchTarget(
 //
 // 统一视图里没有「当前邮箱」, 这时「当前邮箱」按全部邮箱搜; 侧栏里按账号展开的行 ("unread@s2~a") 算那个账号。
 // 统一视图的「当前文件夹」是视图里各账号的那些文件夹 (如各账号的收件箱), 「未读」与筛选文件夹还带着视图的条件。
-// 「除垃圾邮件与已删除外」按「当前邮箱」的账号 (统一视图里是全部账号) 去掉这两类文件夹。
+// 「除垃圾邮件与已删除外」按「当前邮箱」的账号 (统一视图里是全部账号) 去掉这两类文件夹;
+// 正打开着其中一类时那一类不去掉: 在「已删除」里搜索, 要找的多半就是删掉的邮件。
 func (a *App) searchTargets(st *store.Store, sc SearchScope) ([]searchTarget, error) {
 	view, only := splitViewAccount(sc.View)
 	switch sc.Kind {
@@ -311,19 +309,35 @@ func (a *App) searchTargets(st *store.Store, sc SearchScope) ([]searchTarget, er
 				accounts = append(accounts, acc.ID)
 			}
 		}
-		var refs []store.MailboxRef
+		var out []searchTarget
 		for _, acc := range accounts {
 			boxes, err := st.Mailboxes(a.ctx, acc)
 			if err != nil {
 				return nil, err
 			}
-			for _, b := range boxes {
-				if b.Kind != store.KindJunk && b.Kind != store.KindTrash {
-					refs = append(refs, store.MailboxRef{AccountID: acc, MailboxID: b.ID})
+			open := view
+			if view == "" {
+				if i := slices.IndexFunc(boxes, func(b store.Mailbox) bool { return b.ID == sc.MailboxID }); i >= 0 {
+					open = boxes[i].Kind
 				}
 			}
+			t := searchTarget{accountID: acc}
+			for _, b := range boxes {
+				if (b.Kind == store.KindJunk || b.Kind == store.KindTrash) && b.Kind != open {
+					t.notOnlyIn = append(t.notOnlyIn, b.ID)
+				} else {
+					t.boxes = append(t.boxes, store.MailboxRef{AccountID: acc, MailboxID: b.ID})
+				}
+			}
+			// 没有要去掉的文件夹时就是整个账号; 只剩要去掉的文件夹时没有可搜的。
+			if len(t.notOnlyIn) == 0 {
+				t.boxes = nil
+			} else if len(t.boxes) == 0 {
+				continue
+			}
+			out = append(out, t)
 		}
-		return groupSearchTargets(refs, store.EmailFilter{}), nil
+		return out, nil
 	}
 
 	accounts, err := st.Accounts(a.ctx)

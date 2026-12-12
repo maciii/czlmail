@@ -9,7 +9,7 @@ import {
   ArrowUpToLine,
   FolderInput,
   Forward,
-  ListFilter,
+  Funnel,
   Loader2,
   MailOpen,
   MoreHorizontal,
@@ -107,6 +107,9 @@ import { formatKey, shortcutActionOf, useShortcuts, type ShortcutAction } from "
 import { clearSessionCaches } from "@/lib/session-caches";
 
 const PAGE_SIZE = 50;
+
+// 列表里装的是搜索结果时的 listView (文件夹视图的键都带 "|")。
+const SEARCH_VIEW = "search";
 
 // 定位一封邮件时最多加载多少封。再深就不值得了: 每 200 封一次查询,
 // 列表也长到滚动条没有意义, 这时只打开邮件、不强求列表停在它上面。
@@ -334,7 +337,11 @@ export function MailShell({ active, onSignedOut }: { active: boolean; onSignedOu
     : (mailboxes.find((m) => m.id === mailboxId)?.kind ?? "");
   const selected = parseEmailKey(selectedKey);
   // 只列未读的视图: 标为已读的邮件随之离开列表。搜索结果不按未读筛。
-  const unreadOnly = !searching && isUnreadOnlyView(unified, smartFolders.folders);
+  // 搜索时看面板的「未读」; 范围是当前文件夹时视图自带的未读条件也算。
+  const unreadOnly = searching
+    ? filters.read === "unread" ||
+      ((scopeKind === "folder" || scopeKind === "subfolders") && isUnreadOnlyView(unified, smartFolders.folders))
+    : isUnreadOnlyView(unified, smartFolders.folders);
   // 新写的信从哪个账号发: 在看某个账号的文件夹时用它, 统一视图里用个人账号。
   const flatList = !searching && ["drafts", "scheduled"].includes(currentKind);
   // 只看一个账号的统一视图 (按账号展开的行) 里用那个账号。
@@ -545,7 +552,7 @@ export function MailShell({ active, onSignedOut }: { active: boolean; onSignedOu
 
   // 当前看的是哪个列表。撤销删除时只在同一个列表里把选中放回恢复的那封。
   const viewKey = `${unified}|${accountId}|${mailboxId}`;
-  useLayoutEffect(() => () => { ++intent.current; }, [viewKey, active, selectedKey, query]);
+  useLayoutEffect(() => () => { ++intent.current; }, [viewKey, active, selectedKey, query, conditions, scopeKind]);
   const viewRef = useRef(viewKey);
   useEffect(() => {
     viewRef.current = viewKey;
@@ -628,6 +635,7 @@ export function MailShell({ active, onSignedOut }: { active: boolean; onSignedOu
         if (searching) {
           pendingEmail.current = { key, index };
           setQuery("");
+          setFilters(EMPTY_FILTERS);
           return;
         }
         if (!emailsRef.current.some((e) => emailKey(e) === key) && index >= emailsRef.current.length) {
@@ -687,7 +695,14 @@ export function MailShell({ active, onSignedOut }: { active: boolean; onSignedOu
     refreshLoadedRef.current = refreshLoaded;
   }, [refreshLoaded]);
 
+  // 正在搜索时由搜索 effect 设为「照原样再搜一遍」: 这时列表是搜索结果, 按文件夹重载会把结果冲掉。
+  const searchAgain = useRef<(() => void) | null>(null);
+
   const reload = useCallback(() => {
+    if (searchAgain.current) {
+      searchAgain.current();
+      return;
+    }
     loadToken.current += 1;
     refreshLoadedRef.current(loadToken.current);
   }, []);
@@ -785,6 +800,7 @@ export function MailShell({ active, onSignedOut }: { active: boolean; onSignedOu
   useEffect(() => {
     const q = query.trim();
     if (!q && filterCount === 0) {
+      searchAgain.current = null;
       if (searching) {
         setSearching(false);
         // 退出搜索是为了打开某封邮件时, 直接加载到它所在的那一页。
@@ -813,42 +829,63 @@ export function MailShell({ active, onSignedOut }: { active: boolean; onSignedOu
       mailboxId: unified ? "" : mailboxId,
       ...conditions,
     };
-    const timer = setTimeout(async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // 本地结果已经摆出来了: 之后的刷新 (同步推送、操作完成后) 静默进行, 不显示骨架。
+    let shown = false;
+    const run = async () => {
+      timer = undefined;
       loadToken.current += 1;
       const token = loadToken.current;
+      const quiet = shown;
       setSearching(true);
-      setLoading(true);
-      try {
-        const found = await api.searchEmailsScoped(scope, q, 100);
+      if (!quiet) {
+        setLoading(true);
+        try {
+          const found = await api.searchEmailsScoped(scope, q, 100);
+          if (token !== loadToken.current) return;
+          // 搜索结果不是文件夹列表, 不记进列表缓存。
+          listView.current = SEARCH_VIEW;
+          setEmails(overlay(found ?? []));
+          setHasMore(false);
+          shown = true;
+        } catch (err) {
+          toast.error(errorMessage(err));
+        } finally {
+          if (token === loadToken.current) setLoading(false);
+        }
         if (token !== loadToken.current) return;
-        // 搜索结果不是文件夹列表, 不记进列表缓存。
-        listView.current = "";
-        setEmails(overlay(found ?? []));
-        setHasMore(false);
-      } catch (err) {
-        toast.error(errorMessage(err));
-      } finally {
-        if (token === loadToken.current) setLoading(false);
+        setSearchingServer(true);
       }
-      if (token !== loadToken.current) return;
-      setSearchingServer(true);
       try {
+        // 已含本地结果; 刷新时也走它, 只在服务器上命中的那些才不会掉出列表。
         const merged = await api.searchEmailsScopedOnServer(scope, q, 100);
         if (token === loadToken.current) {
-          listView.current = "";
-          setEmails(overlay(merged ?? []));
+          const list = overlay(merged ?? []);
+          // 只列未读时, 正打开着、刚标为已读的那封留在原处, 同未读视图。
+          setEmails(quiet ? keepOpen(list, SEARCH_VIEW) : list);
+          listView.current = SEARCH_VIEW;
+          setHasMore(false);
+          shown = true;
         }
       } catch {
         // 服务端检索只是补充，失败时保留本地结果。
       } finally {
         if (token === loadToken.current) setSearchingServer(false);
       }
-    }, 300);
+    };
+    const schedule = () => {
+      timer ??= setTimeout(run, 300);
+    };
+    schedule();
+    searchAgain.current = schedule;
 
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      searchAgain.current = null;
+    };
     // searching 由本 effect 自己设置，列进依赖会造成循环。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query, conditions, filterCount, unified, accountId, mailboxId, scopeKind, reload, loadPrefix, overlay]);
+  }, [query, conditions, filterCount, unified, accountId, mailboxId, scopeKind, reload, loadPrefix, overlay, keepOpen]);
 
   /* ---------- 操作 ---------- */
 
@@ -2236,10 +2273,10 @@ export function MailShell({ active, onSignedOut }: { active: boolean; onSignedOu
                       "relative flex size-6 items-center justify-center rounded transition-colors",
                       filterCount > 0 || filterOpen
                         ? "bg-brand-soft text-brand-strong"
-                        : "text-muted-foreground hover:text-foreground hover:bg-accent",
+                        : "text-muted-foreground hover:text-foreground hover:bg-muted",
                     )}
                   >
-                    <ListFilter className="size-4" />
+                    <Funnel className="size-4" />
                     {filterCount > 0 && <span className="bg-brand-strong absolute top-0.5 right-0.5 size-1.5 rounded-full" />}
                   </button>
                 </div>

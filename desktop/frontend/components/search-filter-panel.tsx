@@ -86,13 +86,14 @@ export function SearchFilterPanel({
 
   return (
     <form
-      className="border-border bg-background flex shrink-0 flex-col gap-3 border-b px-3 py-3"
+      className="border-border bg-background flex max-h-[65%] shrink-0 flex-col gap-3 overflow-y-auto border-b px-3 py-3"
       onSubmit={(e) => {
         e.preventDefault();
         onDone();
       }}
       onKeyDown={(e) => {
-        if (e.key === "Escape") {
+        // 下拉框开着时 Esc 只关下拉框 (它的浮层在 React 树里仍是这里的子节点, 事件会冒上来)。
+        if (e.key === "Escape" && !e.defaultPrevented) {
           e.stopPropagation();
           onDone();
         }

@@ -62,15 +62,6 @@ func (s *Store) searchByPrefix(ctx context.Context, accountID, query string, lim
 	return scanSummaries(rows)
 }
 
-// SearchEmailsIn 同 SearchEmails, 只在 boxes 里、满足 f 的邮件中找 (界面上的搜索范围「当前文件夹」「含子文件夹」)。
-// boxes 可以跨账号; 为空时没有结果。
-func (s *Store) SearchEmailsIn(ctx context.Context, boxes []MailboxRef, f EmailFilter, query string, limit int) ([]EmailSummary, error) {
-	if strings.TrimSpace(query) == "" || len(boxes) == 0 {
-		return nil, nil
-	}
-	return s.SearchFiltered(ctx, "", boxes, f, SearchText{Text: query}, limit)
-}
-
 // SearchText 是搜索的文字: Text 是搜索框里的 (主题、摘要、正文), Body 是搜索面板的「包含字词」(摘要、正文)。
 // 两者都可以为空, 这时只按条件列出。
 type SearchText struct {
@@ -78,25 +69,17 @@ type SearchText struct {
 	Body string
 }
 
-// SearchFiltered 在本地缓存里搜索满足 f 与 q 的邮件, 按收件时间倒序。
+// SearchFiltered 在本地缓存里搜索满足 q 与全部 filters 的邮件, 按收件时间倒序。
 // boxes 不为空时只在这些文件夹里找 (可以跨账号), 否则在 accountID 整个账号里找; 两者都没有时没有结果。
 //
 // 文字按 SearchEmails 的规则: 三个字符以上走全文索引, 更短的在主题与发件人 (「包含字词」在摘要与正文) 上做子串匹配。
 func (s *Store) SearchFiltered(
-	ctx context.Context, accountID string, boxes []MailboxRef, f EmailFilter, q SearchText, limit int,
+	ctx context.Context, accountID string, boxes []MailboxRef, filters []EmailFilter, q SearchText, limit int,
 ) ([]EmailSummary, error) {
-	var where []string
-	var args []any
-	switch {
-	case len(boxes) > 0:
-		w, a := filterWhere(boxes, f)
-		where, args = []string{w}, a
-	case accountID != "":
-		w, a := filterConds(f)
-		where, args = append([]string{"e.account_id = ?"}, w...), append([]any{accountID}, a...)
-	default:
+	if len(boxes) == 0 && accountID == "" {
 		return nil, nil
 	}
+	where, args := scopeWhere(accountID, boxes, filters)
 
 	var match []string
 	if text := strings.TrimSpace(q.Text); text != "" {
@@ -138,20 +121,30 @@ func (s *Store) SearchFiltered(
 	return scanSummaries(rows)
 }
 
-// FilterEmailIDs 取这些 id 里满足 f (且 boxes 不为空时在其中) 的列表行, 按收件时间倒序。
-// 服务端检索命中的邮件用它按本地能判断的条件再过一遍: 服务器不会处理的条件 (如「无标签」) 不会漏。
-func (s *Store) FilterEmailIDs(ctx context.Context, accountID string, ids []string, boxes []MailboxRef, f EmailFilter) ([]EmailSummary, error) {
-	if len(ids) == 0 {
-		return nil, nil
-	}
+// scopeWhere 是"在这些文件夹里 (为空时在 accountID 整个账号里) 且满足全部 filters"的条件。
+func scopeWhere(accountID string, boxes []MailboxRef, filters []EmailFilter) ([]string, []any) {
 	var where []string
 	var args []any
 	if len(boxes) > 0 {
-		w, a := filterWhere(boxes, f)
-		where, args = []string{w}, a
+		w, a := filterWhere(boxes, EmailFilter{})
+		where, args = append(where, w), append(args, a...)
 	} else {
-		where, args = filterConds(f)
+		where, args = append(where, "e.account_id = ?"), append(args, accountID)
 	}
+	for _, f := range filters {
+		w, a := filterConds(f)
+		where, args = append(where, w...), append(args, a...)
+	}
+	return where, args
+}
+
+// FilterEmailIDs 取这些 id 里满足全部 filters (且 boxes 不为空时在其中) 的列表行, 按收件时间倒序。
+// 服务端检索命中的邮件用它按本地能判断的条件再过一遍。
+func (s *Store) FilterEmailIDs(ctx context.Context, accountID string, ids []string, boxes []MailboxRef, filters []EmailFilter) ([]EmailSummary, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	where, args := scopeWhere(accountID, boxes, filters)
 	where = append(where, "e.account_id = ?", "e.id IN (?"+strings.Repeat(",?", len(ids)-1)+")")
 	args = append(args, accountID)
 	for _, id := range ids {

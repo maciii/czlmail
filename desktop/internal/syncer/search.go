@@ -2,56 +2,60 @@ package syncer
 
 import (
 	"context"
+	"reflect"
+	"slices"
 	"time"
 
 	"git.sr.ht/~rockorager/go-jmap"
 	"git.sr.ht/~rockorager/go-jmap/mail/email"
 )
 
-// SearchServer 交给服务端做全文检索(Email/query 的 text 条件), 覆盖整个账号的全部文件夹。
+// SearchServer 按条件查询服务端, 只在 mailboxIDs 这些文件夹里找; 为空时在整个账号里找。
 //
 // 本地缓存只有首次引导的最近一批与翻过的页, 归档里的旧邮件多半不在本地, 只搜本地就会搜不到;
-// 服务端还能命中没拉过正文的邮件。命中而本地没有的邮件把元数据补进缓存(不拉正文),
-// 返回 id 按收件时间倒序。与翻页补取一样不写 state、不拿同步锁。
-func (s *Syncer) SearchServer(ctx context.Context, accountID, text string, limit int) ([]string, error) {
-	return s.QueryServer(ctx, accountID, EmailFilter{Text: text}, limit)
-}
-
-// SearchServerIn 按条件查询服务端, 只在这些文件夹里找 (搜索范围「当前文件夹」「含子文件夹」); 为空时在整个账号里找。
-// 语义同 QueryServer: 命中而本地没有的补元数据进缓存, 返回命中的 id (去重, 顺序不保证, 调用方按本地的收件时间重排)。
+// 服务端还能命中没拉过正文的邮件。语义同 QueryServer: 命中而本地没有的补元数据进缓存 (不写 state、不拿同步锁),
+// 返回命中的 id (去重, 顺序不保证, 调用方按本地的收件时间重排)。
 //
-// 每个文件夹各发一个 Email/query (同一个请求里), 不用 OR 组合条件: 网关后面的 Exchange、Gmail 未必支持 FilterOperator,
-// inMailbox 是都支持的。f.MailboxID 不用。
-func (s *Syncer) SearchServerIn(ctx context.Context, accountID string, f EmailFilter, mailboxIDs []string, limit int) ([]string, error) {
-	if len(mailboxIDs) == 0 {
-		return s.QueryServer(ctx, accountID, f, limit)
-	}
-	req := &jmap.Request{Context: ctx}
-	for _, box := range mailboxIDs {
-		g := f
-		g.MailboxID = box
-		req.Invoke(&email.Query{
-			Account: s.server(accountID),
-			Filter:  g.condition(),
-			Sort:    []*email.SortComparator{{Property: "receivedAt", IsAscending: false}},
-			Limit:   uint64(limit),
-		})
-	}
-	resp, err := s.do(req)
-	if err != nil {
-		return nil, err
+// filters 是几组条件, 满足任意一组即可 (如「收件人或抄送」)。每组条件在每个文件夹里各发一个 Email/query,
+// 不用 OR 组合条件: 网关后面的 Exchange、Gmail 未必支持, inMailbox 是都支持的。
+// 一个请求放不下时 (服务器的 maxCallsInRequest) 分成几个请求。
+func (s *Syncer) SearchServer(ctx context.Context, accountID string, filters []EmailFilter, mailboxIDs []string, limit int) ([]string, error) {
+	var queries []EmailFilter
+	for _, f := range filters {
+		if len(mailboxIDs) == 0 {
+			queries = append(queries, f)
+		}
+		for _, box := range mailboxIDs {
+			f.MailboxID = box
+			queries = append(queries, f)
+		}
 	}
 	seen := map[jmap.ID]bool{}
 	var ids []jmap.ID
-	for _, inv := range resp.Responses {
-		q, ok := inv.Args.(*email.QueryResponse)
-		if !ok {
-			return nil, &Error{Code: CodeUnhandled, Msg: "unexpected response to Email/query"}
+	for chunk := range slices.Chunk(queries, max(s.maxCallsInRequest, 1)) {
+		req := &jmap.Request{Context: ctx}
+		for _, f := range chunk {
+			req.Invoke(&email.Query{
+				Account: s.server(accountID),
+				Filter:  f.filter(),
+				Sort:    []*email.SortComparator{{Property: "receivedAt", IsAscending: false}},
+				Limit:   uint64(limit),
+			})
 		}
-		for _, id := range q.IDs {
-			if !seen[id] {
-				seen[id] = true
-				ids = append(ids, id)
+		resp, err := s.do(req)
+		if err != nil {
+			return nil, err
+		}
+		for _, inv := range resp.Responses {
+			q, ok := inv.Args.(*email.QueryResponse)
+			if !ok {
+				return nil, &Error{Code: CodeUnhandled, Msg: "unexpected response to Email/query"}
+			}
+			for _, id := range q.IDs {
+				if !seen[id] {
+					seen[id] = true
+					ids = append(ids, id)
+				}
 			}
 		}
 	}
@@ -76,8 +80,14 @@ type EmailFilter struct {
 	HasAttachment bool
 	// Keyword 是必须有的关键字 (标签、$completed 等); 与 Flagged 同时给时以 Flagged 为准。
 	Keyword string
-	// Read 只要已读 ($seen); 与 Keyword、Flagged 同时给时让位于它们 (条件里只能有一个 hasKeyword), 调用方在本地再筛。
+	// Read 只要已读 ($seen)。
 	Read bool
+	// NotKeywords 里的关键字一个都不能有。
+	NotKeywords []string
+	// NotOnlyIn 排除只在这些文件夹里的邮件 (如垃圾邮件与已删除)。
+	NotOnlyIn []string
+	// CC 是抄送 (名字或地址) 里要包含的文字。
+	CC string
 	// Body 是正文里要包含的文字。
 	Body string
 	// MinSize / MaxSize 是邮件大小 (字节) 的下限与上限, 0 不限。
@@ -87,7 +97,7 @@ type EmailFilter struct {
 
 // Empty 表示没有任何条件, 这时查询等于列出整个账号, 调用方应拒绝。
 func (f EmailFilter) Empty() bool {
-	return f == EmailFilter{}
+	return reflect.DeepEqual(f, EmailFilter{})
 }
 
 // QueryServer 按条件查询服务端, 语义同 SearchServer: 命中而本地没有的补元数据进缓存, 返回 id 按收件时间倒序。
@@ -105,8 +115,11 @@ func (s *Syncer) FillFromServer(ctx context.Context, accountID string, f EmailFi
 // condition 是 f 对应的 Email/query 条件。
 func (f EmailFilter) condition() *email.FilterCondition {
 	cond := &email.FilterCondition{
-		Text: f.Text, From: f.From, To: f.To, Subject: f.Subject, Body: f.Body,
+		Text: f.Text, From: f.From, To: f.To, Cc: f.CC, Subject: f.Subject, Body: f.Body,
 		InMailbox: jmap.ID(f.MailboxID), HasAttachment: f.HasAttachment,
+	}
+	for _, id := range f.NotOnlyIn {
+		cond.InMailboxOtherThan = append(cond.InMailboxOtherThan, jmap.ID(id))
 	}
 	if !f.After.IsZero() {
 		cond.After = &f.After
@@ -135,11 +148,32 @@ func (f EmailFilter) condition() *email.FilterCondition {
 	return cond
 }
 
+// filter 是完整的条件。一个 FilterCondition 里 hasKeyword、notKeyword 各只能有一个, 放不下的用 AND 接在后面;
+// 放得下时不用 AND, 少依赖服务器对组合条件的支持。
+func (f EmailFilter) filter() email.Filter {
+	cond := f.condition()
+	and := []email.Filter{cond}
+	if f.Read && cond.HasKeyword != "$seen" {
+		and = append(and, &email.FilterCondition{HasKeyword: "$seen"})
+	}
+	for _, kw := range f.NotKeywords {
+		if cond.NotKeyword == "" {
+			cond.NotKeyword = kw
+			continue
+		}
+		and = append(and, &email.FilterCondition{NotKeyword: kw})
+	}
+	if len(and) == 1 {
+		return cond
+	}
+	return &email.FilterOperator{Operator: jmap.OperatorAND, Conditions: and}
+}
+
 func (s *Syncer) queryServer(ctx context.Context, accountID string, f EmailFilter, limit int) ([]string, int, error) {
 	req := &jmap.Request{Context: ctx}
 	req.Invoke(&email.Query{
 		Account: s.server(accountID),
-		Filter:  f.condition(),
+		Filter:  f.filter(),
 		Sort:    []*email.SortComparator{{Property: "receivedAt", IsAscending: false}},
 		Limit:   uint64(limit),
 	})
